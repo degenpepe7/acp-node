@@ -504,6 +504,8 @@ class AcpJob {
     content: string,
     amount: FareAmountBase,
     recipient: Address,
+    duration: number,
+    nextPhase: AcpJobPhases,
     expiredAt: Date = new Date(Date.now() + 1000 * 60 * 5)
   ) {
     const operations: OperationPayload[] = [];
@@ -513,7 +515,7 @@ class AcpJob {
       this.priceType === PriceType.PERCENTAGE;
 
     operations.push(
-      this.acpContractClient.createPayableMemo(
+      this.acpContractClient.createSubscriptionMemo(
         this.id,
         content,
         amount.amount,
@@ -522,8 +524,8 @@ class AcpJob {
           ? BigInt(Math.round(this.priceValue * 10000))
           : feeAmount.amount,
         isPercentagePricing ? FeeType.PERCENTAGE_FEE : FeeType.NO_FEE,
-        AcpJobPhases.NEGOTIATION,
-        MemoType.PAYABLE_REQUEST_SUBSCRIPTION,
+        duration,
+        nextPhase,
         expiredAt,
         amount.fare.contractAddress
       )
@@ -559,6 +561,16 @@ class AcpJob {
         memo.id,
         true,
         reason || "Subscription payment approved"
+      )
+    );
+
+    operations.push(
+      this.acpContractClient.createMemo(
+        this.id,
+        `Subscription payment made. ${reason ?? ""}`.trim(),
+        MemoType.MESSAGE,
+        true,
+        AcpJobPhases.EVALUATION
       )
     );
 

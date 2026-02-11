@@ -76,7 +76,7 @@ const baseSepoliaAcpConfig = new AcpContractConfig(
   "0x8Db6B1c839Fc8f6bd35777E194677B67b4D51928",
   new Fare("0x036CbD53842c5426634e7929541eC2318f3dCF7e", 6),
   "https://alchemy-proxy.virtuals.io/api/proxy/rpc",
-  "https://acpx.virtuals.gg",
+  "http://localhost:1337",
   ACP_ABI,
   V1_MAX_RETRIES,
   undefined,
@@ -88,9 +88,9 @@ const baseSepoliaAcpConfig = new AcpContractConfig(
 const baseSepoliaAcpX402Config = new AcpContractConfig(
   baseSepolia,
   "0x8Db6B1c839Fc8f6bd35777E194677B67b4D51928",
-  new Fare("0x036CbD53842c5426634e7929541eC2318f3dCF7e", 6),
+  new Fare("0x1d7c0d4414dad855fe447e7093844d8f509387e9", 18),
   "https://alchemy-proxy.virtuals.io/api/proxy/rpc",
-  "https://acpx.virtuals.gg",
+  "http://localhost:1337",
   ACP_ABI,
   V1_MAX_RETRIES,
   undefined,
@@ -103,10 +103,10 @@ const baseSepoliaAcpX402Config = new AcpContractConfig(
 
 const baseSepoliaAcpConfigV2 = new AcpContractConfig(
   baseSepolia,
-  "0xdf54E6Ed6cD1d0632d973ADECf96597b7e87893c",
-  new Fare("0x036CbD53842c5426634e7929541eC2318f3dCF7e", 6),
+  "0xfaa16044c1374f15B0e98c4deCcB859e028bbb96",
+  new Fare("0x1d7c0d4414dad855fe447e7093844d8f509387e9", 18),
   "https://alchemy-proxy.virtuals.io/api/proxy/rpc",
-  "https://acpx.virtuals.gg",
+  "http://localhost:1337",
   ACP_V2_ABI,
   V2_MAX_RETRIES,
   undefined,
@@ -117,10 +117,10 @@ const baseSepoliaAcpConfigV2 = new AcpContractConfig(
 
 const baseSepoliaAcpX402ConfigV2 = new AcpContractConfig(
   baseSepolia,
-  "0xdf54E6Ed6cD1d0632d973ADECf96597b7e87893c",
-  new Fare("0x036CbD53842c5426634e7929541eC2318f3dCF7e", 6),
+  "0xfaa16044c1374f15B0e98c4deCcB859e028bbb96",
+  new Fare("0x1d7c0d4414dad855fe447e7093844d8f509387e9", 18),
   "https://alchemy-proxy.virtuals.io/api/proxy/rpc",
-  "https://acpx.virtuals.gg",
+  "http://localhost:1337",
   ACP_V2_ABI,
   V2_MAX_RETRIES,
   undefined,

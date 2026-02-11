@@ -295,6 +295,47 @@ abstract class BaseAcpContractClient {
     }
   }
 
+  createSubscriptionMemo(
+    jobId: number,
+    content: string,
+    amountBaseUnit: bigint,
+    recipient: Address,
+    feeAmountBaseUnit: bigint,
+    feeType: FeeType,
+    duration: number,
+    nextPhase: AcpJobPhases,
+    expiredAt: Date,
+    token: Address = this.config.baseFare.contractAddress
+  ): OperationPayload {
+    try {
+      const data = encodeFunctionData({
+        abi: this.abi,
+        functionName: "createSubscriptionMemo",
+        args: [
+          jobId,
+          content,
+          token,
+          amountBaseUnit,
+          recipient,
+          feeAmountBaseUnit,
+          feeType,
+          duration,
+          Math.floor(expiredAt.getTime() / 1000),
+          nextPhase,
+        ],
+      });
+
+      const payload: OperationPayload = {
+        data: data,
+        contractAddress: this.contractAddress,
+      };
+
+      return payload;
+    } catch (error) {
+      throw new AcpError("Failed to create subscription memo", error);
+    }
+  }
+
   createCrossChainPayableMemo(
     jobId: number,
     content: string,
