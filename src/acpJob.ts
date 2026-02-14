@@ -337,11 +337,13 @@ class AcpJob {
         )
       : new FareAmount(0, this.baseFare);
 
-    const totalAmount =
-      baseFareAmount.fare.contractAddress ===
-      transferAmount.fare.contractAddress
-        ? baseFareAmount.add(transferAmount)
-        : baseFareAmount;
+    const sameToken =
+      baseFareAmount.fare.contractAddress.toLowerCase() ===
+      transferAmount.fare.contractAddress.toLowerCase();
+
+    const totalAmount = sameToken
+      ? baseFareAmount.add(transferAmount)
+      : baseFareAmount;
 
     operations.push(
       this.acpContractClient.approveAllowance(
@@ -350,10 +352,7 @@ class AcpJob {
       )
     );
 
-    if (
-      baseFareAmount.fare.contractAddress !==
-      transferAmount.fare.contractAddress
-    ) {
+    if (!sameToken) {
       operations.push(
         this.acpContractClient.approveAllowance(
           transferAmount.amount,
