@@ -16,10 +16,12 @@ import {
 } from "./configs/acpConfigs";
 import { USDC_TOKEN_ADDRESS } from "./constants";
 import { AcpAccount } from "./acpAccount";
+import { ISubscriptionCheckResponse } from "./interfaces";
 
 export enum PriceType {
   FIXED = "fixed",
   PERCENTAGE = "percentage",
+  SUBSCRIPTION = "subscription",
 }
 class AcpJobOffering {
   private ajv: Ajv;
@@ -31,7 +33,8 @@ class AcpJobOffering {
     public name: string,
     public price: number,
     public priceType: PriceType = PriceType.FIXED,
-    public requirement?: Object | string
+    public requirement?: Object | string,
+    public subscriptionTiers: string[] = [],
   ) {
     this.ajv = new Ajv({ allErrors: true });
   }
@@ -40,11 +43,11 @@ class AcpJobOffering {
     serviceRequirement: Object | string,
     evaluatorAddress?: Address,
     expiredAt: Date = new Date(Date.now() + 1000 * 60 * 60 * 24), // default: 1 day
-    subscriptionMetadata?: string
+    preferredSubscriptionTier?: string,
   ) {
     if (this.providerAddress === this.acpClient.walletAddress) {
       throw new AcpError(
-        "Provider address cannot be the same as the client address"
+        "Provider address cannot be the same as the client address",
       );
     }
 
@@ -57,31 +60,108 @@ class AcpJobOffering {
       }
     }
 
+    let account: AcpAccount | null = null;
+    let subscriptionTier = "";
+
+    // Subscription flow only activates when a tier is explicitly requested
+    // or the offering is a subscription type with tiers available.
+    const hasSubscriptionTiers = this.subscriptionTiers.length > 0;
+    const isSubscriptionOffering =
+      preferredSubscriptionTier != null ||
+      (this.priceType === PriceType.SUBSCRIPTION && hasSubscriptionTiers);
+
+    const raw = await this.acpClient.getByClientAndProvider(
+      this.acpContractClient.walletAddress,
+      this.providerAddress,
+      this.acpContractClient,
+      isSubscriptionOffering ? this.name : undefined,
+    );
+    const subscriptionCheck =
+      raw && typeof raw === "object" && "accounts" in raw
+        ? (raw as ISubscriptionCheckResponse)
+        : null;
+
+    console.log("raw: ", raw);
+
+    const effectivePriceType = isSubscriptionOffering
+      ? PriceType.SUBSCRIPTION
+      : this.priceType === PriceType.SUBSCRIPTION
+        ? PriceType.FIXED
+        : this.priceType;
+    const effectivePrice = effectivePriceType === PriceType.SUBSCRIPTION ? 0 : this.price;
+
+    const subscriptionRequired = effectivePriceType === PriceType.SUBSCRIPTION;
+
     const finalServiceRequirement: Record<string, any> = {
       name: this.name,
       requirement: serviceRequirement,
-      priceValue: this.price,
-      priceType: this.priceType,
+      priceValue: subscriptionRequired ? 0 : effectivePrice,
+      priceType: effectivePriceType,
     };
 
     const fareAmount = new FareAmount(
-      this.priceType === PriceType.FIXED ? this.price : 0,
-      this.acpContractClient.config.baseFare
+      effectivePriceType === PriceType.FIXED ? effectivePrice : 0,
+      this.acpContractClient.config.baseFare,
     );
 
-    let account: AcpAccount | null = null;
-    if (subscriptionMetadata) {
-      account = await this.acpClient.getValidSubscriptionAccount(
-        this.providerAddress,
-        subscriptionMetadata,
-        this.acpContractClient
-      );
+    // Validate preferred tier against offering's subscriptionTiers
+    if (preferredSubscriptionTier) {
+      if (!hasSubscriptionTiers) {
+        throw new AcpError(
+          `Offering "${this.name}" does not support subscription tiers`,
+        );
+      }
+      if (!this.subscriptionTiers.includes(preferredSubscriptionTier)) {
+        throw new AcpError(
+          `Preferred subscription tier "${preferredSubscriptionTier}" is not offered. Available: ${this.subscriptionTiers.join(", ")}`,
+        );
+      }
+    }
+
+    // Subscription account selection priority:
+    // 1. Valid account matching preferred tier
+    // 2. Any valid account
+    // 3. Expired account (expiry = 0), reuse it
+    // 4. No account — createJob will create a new one
+
+    if (!subscriptionRequired) {
+      account = raw instanceof AcpAccount ? raw : null;
+    } else if (subscriptionCheck) {
+      const now = Math.floor(Date.now() / 1000);
+      const allAccounts = subscriptionCheck.accounts ?? [];
+
+      const preferredValidAccount = preferredSubscriptionTier
+        ? allAccounts.find((a) => {
+            if (a.expiry == null || a.expiry <= now) return false;
+            const meta =
+              typeof a.metadata === "string"
+                ? (() => { try { return JSON.parse(a.metadata); } catch { return {}; } })()
+                : (a.metadata ?? {});
+            return meta?.name === preferredSubscriptionTier;
+          })
+        : undefined;
+
+      const anyValidAccount = preferredValidAccount
+        ?? allAccounts.find((a) => a.expiry != null && a.expiry > now);
+
+      const reusableAccount = anyValidAccount
+        ?? allAccounts.find((a) => a.expiry == null || a.expiry === 0);
+
+      if (reusableAccount) {
+        account = new AcpAccount(
+          this.acpContractClient,
+          reusableAccount.id,
+          reusableAccount.clientAddress,
+          reusableAccount.providerAddress,
+          reusableAccount.metadata,
+          reusableAccount.expiry,
+        );
+      } else {
+        subscriptionTier = preferredSubscriptionTier ?? "";
+      }
     } else {
-      account = await this.acpClient.getByClientAndProvider(
-        this.acpContractClient.walletAddress,
-        this.providerAddress,
-        this.acpContractClient
-      );
+      // No accounts at all — new account will be created by createJob
+      subscriptionTier = preferredSubscriptionTier ?? "";
     }
 
     const isV1 = [
@@ -90,8 +170,6 @@ class AcpJobOffering {
       baseAcpConfig.contractAddress,
       baseAcpX402Config.contractAddress,
     ].includes(this.acpContractClient.config.contractAddress);
-
-    let createJobPayload: OperationPayload;
 
     const chainId = this.acpContractClient.config.chain
       .id as keyof typeof USDC_TOKEN_ADDRESS;
@@ -103,48 +181,57 @@ class AcpJobOffering {
     const isX402Job =
       this.acpContractClient.config.x402Config && isUsdcPaymentToken;
 
+    // For subscription jobs, include tier name only as account metadata (before payment)
+    const subscriptionMetadata = JSON.stringify({ name: subscriptionTier });
+
+    const createJobOperations: OperationPayload[] = [];
+
     if (isV1 || !account) {
-      createJobPayload = this.acpContractClient.createJob(
-        this.providerAddress,
-        evaluatorAddress || this.acpContractClient.walletAddress,
-        expiredAt,
-        fareAmount.fare.contractAddress,
-        fareAmount.amount,
-        subscriptionMetadata || "",
-        isX402Job
+      createJobOperations.push(
+        this.acpContractClient.createJob(
+          this.providerAddress,
+          evaluatorAddress || this.acpContractClient.walletAddress,
+          expiredAt,
+          fareAmount.fare.contractAddress,
+          subscriptionRequired ? 0n : fareAmount.amount,
+          subscriptionMetadata,
+          isX402Job,
+        ),
       );
     } else {
-      createJobPayload = this.acpContractClient.createJobWithAccount(
-        account.id,
-        evaluatorAddress || zeroAddress,
-        fareAmount.amount,
-        fareAmount.fare.contractAddress,
-        expiredAt,
-        isX402Job
+      createJobOperations.push(
+        this.acpContractClient.createJobWithAccount(
+          account.id,
+          evaluatorAddress || zeroAddress,
+          subscriptionRequired ? 0n : fareAmount.amount,
+          fareAmount.fare.contractAddress,
+          expiredAt,
+          isX402Job,
+        ),
       );
     }
 
-    const { userOpHash }  = await this.acpContractClient.handleOperation([
-      createJobPayload,
-    ]);
+    const { userOpHash } =
+      await this.acpContractClient.handleOperation(createJobOperations);
 
     const jobId = await this.acpContractClient.getJobId(
       userOpHash,
       this.acpContractClient.walletAddress,
-      this.providerAddress
+      this.providerAddress,
     );
 
     const payloads: OperationPayload[] = [];
-
     const setBudgetWithPaymentTokenPayload =
       this.acpContractClient.setBudgetWithPaymentToken(
         jobId,
         fareAmount.amount,
-        fareAmount.fare.contractAddress
+        fareAmount.fare.contractAddress,
       );
 
-    if (setBudgetWithPaymentTokenPayload) {
-      payloads.push(setBudgetWithPaymentTokenPayload);
+    if (!subscriptionRequired) {
+      if (setBudgetWithPaymentTokenPayload) {
+        payloads.push(setBudgetWithPaymentTokenPayload);
+      }
     }
 
     payloads.push(
@@ -153,8 +240,8 @@ class AcpJobOffering {
         JSON.stringify(finalServiceRequirement),
         MemoType.MESSAGE,
         true,
-        AcpJobPhases.NEGOTIATION
-      )
+        AcpJobPhases.NEGOTIATION,
+      ),
     );
 
     await this.acpContractClient.handleOperation(payloads);

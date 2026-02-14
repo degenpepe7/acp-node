@@ -54,6 +54,16 @@ describe("AcpJobOffering Unit Testing", () => {
     });
 
     jest.spyOn(mockAcpClient, "getByClientAndProvider").mockResolvedValue(null);
+    jest
+      .spyOn(mockAcpClient, "getByClientAndProvider")
+      .mockImplementation(async (_client, _provider, _contractClient?, offeringName?) => {
+        if (offeringName != null) {
+          return {
+            accounts: [],
+          };
+        }
+        return null;
+      });
   });
 
   describe("Constructor", () => {
@@ -345,12 +355,22 @@ describe("AcpJobOffering Unit Testing", () => {
       const mockCreateJobPayload = { data: "createJobWithAccountPayload" };
       const mockSetBudgetPayload = { data: "setBudgetPayload" };
       const mockMemoPayload = { data: "memoPayload" };
-      const mockAccount = { id: BigInt(999) };
+      const futureExpiry = Math.floor(Date.now() / 1000) + 86400;
 
-      // Mock getByClientAndProvider to return an account (V2 behavior)
-      jest
-        .spyOn(mockAcpClient, "getByClientAndProvider")
-        .mockResolvedValue(mockAccount as any);
+      // Mock getByClientAndProvider to return valid subscription account (V2 behavior)
+      (mockAcpClient.getByClientAndProvider as jest.Mock).mockResolvedValue({
+        subscriptionAccounts: [
+          {
+            id: 999,
+            clientAddress: mockContractClient.walletAddress,
+            providerAddress: "0xProvider" as Address,
+            metadata: {},
+            expiry: futureExpiry,
+          },
+        ],
+        normalAccounts: [],
+        subscriptionTiers: [{ name: "sub", price: 10, duration: 2592000 }],
+      });
 
       mockContractClient.createJobWithAccount.mockReturnValue(
         mockCreateJobPayload as any,
@@ -388,7 +408,156 @@ describe("AcpJobOffering Unit Testing", () => {
       const createJobCall =
         mockContractClient.createJobWithAccount.mock.calls[0];
       const accountIdParam = createJobCall[0];
-      expect(accountIdParam).toBe(mockAccount.id);
+      expect(accountIdParam).toBe(999);
+    });
+
+    describe("preferred subscription tier validation", () => {
+      const subscriptionRequiredNoValidSub = {
+        subscriptionAccounts: [] as any[],
+        normalAccounts: [] as any[],
+        subscriptionTiers: [
+          { name: "sub_premium", price: 30, duration: 2592000 },
+          { name: "sub_advanced", price: 15, duration: 2592000 },
+        ],
+      };
+
+      it("should call createJob with preferredSubscriptionTier when tier not in backend list", async () => {
+        (mockAcpClient.getByClientAndProvider as jest.Mock).mockResolvedValue(
+          subscriptionRequiredNoValidSub
+        );
+        mockContractClient.createJob.mockReturnValue({ data: "createJobPayload" } as any);
+        mockContractClient.handleOperation.mockResolvedValue({
+          userOpHash: "0xmockUserOpHash",
+        } as any);
+        mockContractClient.getJobId.mockResolvedValue(12345);
+        mockContractClient.setBudgetWithPaymentToken.mockReturnValue({
+          data: "setBudgetPayload",
+        } as any);
+        mockContractClient.createMemo.mockReturnValue({ data: "memoPayload" } as any);
+
+        const offering = new AcpJobOffering(
+          mockAcpClient,
+          mockContractClient,
+          "0xProvider" as Address,
+          "Generate Image",
+          100,
+        );
+
+        const result = await offering.initiateJob(
+          "generate an image",
+          undefined,
+          undefined,
+          "sub_nonexistent"
+        );
+
+        expect(result).toBe(12345);
+        expect(mockContractClient.createJob).toHaveBeenCalledTimes(1);
+        const subscriptionTierParam = mockContractClient.createJob.mock.calls[0][5];
+        expect(subscriptionTierParam).toBe("sub_nonexistent");
+      });
+
+      it("should use preferredSubscriptionTier when it is in offering tiers", async () => {
+        (mockAcpClient.getByClientAndProvider as jest.Mock).mockResolvedValue(
+          subscriptionRequiredNoValidSub
+        );
+        mockContractClient.createJob.mockReturnValue({ data: "createJobPayload" } as any);
+        mockContractClient.handleOperation.mockResolvedValue({
+          userOpHash: "0xmockUserOpHash",
+        } as any);
+        mockContractClient.getJobId.mockResolvedValue(12345);
+        mockContractClient.setBudgetWithPaymentToken.mockReturnValue({
+          data: "setBudgetPayload",
+        } as any);
+        mockContractClient.createMemo.mockReturnValue({ data: "memoPayload" } as any);
+
+        const offering = new AcpJobOffering(
+          mockAcpClient,
+          mockContractClient,
+          "0xProvider" as Address,
+          "Generate Image",
+          100,
+        );
+
+        const result = await offering.initiateJob(
+          "generate an image",
+          undefined,
+          undefined,
+          "sub_advanced"
+        );
+
+        expect(result).toBe(12345);
+        expect(mockContractClient.createJob).toHaveBeenCalledTimes(1);
+        const createJobCall = mockContractClient.createJob.mock.calls[0];
+        const subscriptionTierParam = createJobCall[5];
+        expect(subscriptionTierParam).toBe("sub_advanced");
+      });
+
+      it("should use subscriptionTiers[0] when no preferredSubscriptionTier provided", async () => {
+        (mockAcpClient.getByClientAndProvider as jest.Mock).mockResolvedValue(
+          subscriptionRequiredNoValidSub
+        );
+        mockContractClient.createJob.mockReturnValue({ data: "createJobPayload" } as any);
+        mockContractClient.handleOperation.mockResolvedValue({
+          userOpHash: "0xmockUserOpHash",
+        } as any);
+        mockContractClient.getJobId.mockResolvedValue(12345);
+        mockContractClient.setBudgetWithPaymentToken.mockReturnValue({
+          data: "setBudgetPayload",
+        } as any);
+        mockContractClient.createMemo.mockReturnValue({ data: "memoPayload" } as any);
+
+        const offering = new AcpJobOffering(
+          mockAcpClient,
+          mockContractClient,
+          "0xProvider" as Address,
+          "Generate Image",
+          100,
+        );
+
+        await offering.initiateJob("generate an image");
+
+        expect(mockContractClient.createJob).toHaveBeenCalledTimes(1);
+        const createJobCall = mockContractClient.createJob.mock.calls[0];
+        const subscriptionTierParam = createJobCall[5];
+        expect(subscriptionTierParam).toBe("sub_premium"); // first tier name from backend
+      });
+
+      it("should allow preferredSubscriptionTier when subscriptionTiers is empty (no validation)", async () => {
+        (mockAcpClient.getByClientAndProvider as jest.Mock).mockResolvedValue({
+          subscriptionAccounts: [],
+          normalAccounts: [],
+          subscriptionTiers: [],
+        });
+        (mockAcpClient.getByClientAndProvider as jest.Mock).mockResolvedValue(null);
+        mockContractClient.createJob.mockReturnValue({ data: "createJobPayload" } as any);
+        mockContractClient.handleOperation.mockResolvedValue({
+          userOpHash: "0xmockUserOpHash",
+        } as any);
+        mockContractClient.getJobId.mockResolvedValue(12345);
+        mockContractClient.setBudgetWithPaymentToken.mockReturnValue({
+          data: "setBudgetPayload",
+        } as any);
+        mockContractClient.createMemo.mockReturnValue({ data: "memoPayload" } as any);
+
+        const offering = new AcpJobOffering(
+          mockAcpClient,
+          mockContractClient,
+          "0xProvider" as Address,
+          "Generate Image",
+          100,
+        );
+
+        const result = await offering.initiateJob(
+          "generate an image",
+          undefined,
+          undefined,
+          "sub_custom"
+        );
+
+        expect(result).toBe(12345);
+        const createJobCall = mockContractClient.createJob.mock.calls[0];
+        expect(createJobCall[5]).toBe("sub_custom");
+      });
     });
   });
 });

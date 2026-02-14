@@ -11,6 +11,7 @@ import {
   AcpGraduationStatus,
   AcpOnlineStatus,
 } from "../../src/interfaces";
+import { FareAmount, Fare } from "../../src/acpFare";
 
 jest.mock("socket.io-client", () => ({
   io: jest.fn(() => ({
@@ -35,6 +36,9 @@ describe("AcpClient Unit Testing", () => {
       },
       handleOperation: jest.fn(),
       getJobId: jest.fn(),
+      createJob: jest.fn(),
+      setBudgetWithPaymentToken: jest.fn(),
+      createMemo: jest.fn(),
     } as any;
 
     acpClient = new AcpClient({
@@ -1088,8 +1092,9 @@ describe("AcpClient Unit Testing", () => {
       );
 
       expect(result).toBeInstanceOf(AcpAccount);
-      expect(result?.id).toBe(0);
-      expect(result?.clientAddress).toBe("0xjohnson");
+      const acpResult = result as AcpAccount;
+      expect(acpResult?.id).toBe(0);
+      expect(acpResult?.clientAddress).toBe("0xjohnson");
       expect(global.fetch).toHaveBeenCalledWith(
         `https://test-acp-url.com/api/accounts/client/${mockClientAddress}/provider/${mockProviderAddress}`,
       );
@@ -1129,6 +1134,68 @@ describe("AcpClient Unit Testing", () => {
           "0xProvider" as Address,
         ),
       ).rejects.toThrow("Failed to get account by client and provider");
+    });
+  });
+
+  describe("initiateJob (subscription tier validation)", () => {
+    const providerAddress = "0xProvider1111111111111111111111111111111111" as Address;
+    const mockFare = new Fare("0xToken00000000000000000000000000000000000001", 6);
+    const fareAmount = new FareAmount(100, mockFare);
+
+    const subscriptionCheckResponse = {
+      accounts: [] as any[],
+    };
+
+    beforeEach(() => {
+      // Use a chain id that exists in USDC_TOKEN_ADDRESS so initiateJob does not throw
+      mockContractClient.config.chain = { id: 84532 } as any; // baseSepolia.id
+      jest
+        .spyOn(acpClient, "getByClientAndProvider")
+        .mockResolvedValue(subscriptionCheckResponse);
+      (mockContractClient as any).createAccount = jest.fn().mockReturnValue(null);
+      mockContractClient.createJob.mockReturnValue({ data: "createJobPayload" } as any);
+      mockContractClient.setBudgetWithPaymentToken.mockReturnValue({
+        data: "setBudgetPayload",
+      } as any);
+      mockContractClient.createMemo.mockReturnValue({ data: "memoPayload" } as any);
+      mockContractClient.handleOperation.mockResolvedValue({
+        userOpHash: "0xuserOpHash",
+      } as any);
+      mockContractClient.getJobId.mockResolvedValue(99999);
+    });
+
+    it("should call createJob with preferredSubscriptionTier when no account exists", async () => {
+      const result = await acpClient.initiateJob(
+        providerAddress,
+        {},
+        fareAmount,
+        undefined,
+        new Date(Date.now() + 86400000),
+        "image_generation",
+        "sub_nonexistent"
+      );
+
+      expect(result).toBe(99999);
+      expect(mockContractClient.createJob).toHaveBeenCalledTimes(1);
+      const subscriptionTierArg = mockContractClient.createJob.mock.calls[0][5];
+      expect(subscriptionTierArg).toBe("sub_nonexistent");
+    });
+
+    it("should call createJob with preferredSubscriptionTier when tier is valid", async () => {
+      const result = await acpClient.initiateJob(
+        providerAddress,
+        {},
+        fareAmount,
+        undefined,
+        new Date(Date.now() + 86400000),
+        "image_generation",
+        "sub_advanced"
+      );
+
+      expect(result).toBe(99999);
+      expect(mockContractClient.createJob).toHaveBeenCalledTimes(1);
+      const subscriptionTierArg = mockContractClient.createJob.mock.calls[0][5];
+      expect(subscriptionTierArg).toBe("sub_advanced");
     });
   });
 

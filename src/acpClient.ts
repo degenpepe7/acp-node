@@ -17,6 +17,9 @@ import {
   AcpOnlineStatus,
   IAcpAccount,
   IAcpClientOptions,
+  ISubscriptionCheckResponse,
+  ISubscriptionTier,
+  SubscriptionPaymentRequirementResult,
   IAcpJob,
   IAcpMemoData,
   IAcpResponse,
@@ -105,8 +108,6 @@ class AcpClient {
 
     this.acpClient.interceptors.request.use(async (config) => {
       const accessToken = await this.getAccessToken();
-
-      console.log("accessToken: ", accessToken);
 
       config.headers["authorization"] = `Bearer ${accessToken}`;
       return config;
@@ -283,10 +284,19 @@ class AcpClient {
       if (this.onNewTask) {
         const job = this._hydrateJob(data);
 
-        this.onNewTask(
-          job,
-          job.memos.find((m) => m.id == data.memoToSign),
-        );
+        if (job.phase === AcpJobPhases.EXPIRED) {
+          console.warn(`onNewTask skipped for job ${data.id}: job has expired`);
+          return;
+        }
+
+        try {
+          await this.onNewTask(
+            job,
+            job.memos.find((m) => m.id == data.memoToSign),
+          );
+        } catch (err) {
+          console.error(`onNewTask error for job ${data.id}:`, err);
+        }
       }
     });
 
@@ -406,7 +416,7 @@ class AcpClient {
     const acpContractClient = this.contractClients.find(
       (client) =>
         client.contractAddress.toLowerCase() ===
-        agent.contractAddress.toLowerCase()
+        agent.contractAddress.toLowerCase(),
     );
 
     if (!acpContractClient) {
@@ -426,6 +436,7 @@ class AcpClient {
           jobs.priceV2.value,
           jobs.priceV2.type,
           jobs.requirement,
+          jobs.subscriptionTiers ?? [],
         );
       }),
       contractAddress: agent.contractAddress,
@@ -480,40 +491,20 @@ class AcpClient {
       (await this._fetch<IAcpAgent[]>("/agents/v4/search", "GET", params)) ||
       [];
 
-    console.log(
-      "Raw agents from API:",
-      agents.length,
-      agents.map((a) => ({
-        wallet: a.walletAddress,
-        contract: a.contractAddress,
-      })),
-    );
-    console.log("My wallet:", this.walletAddress);
-
     const availableContractClientAddresses = this.contractClients.map(
       (client) => client.contractAddress.toLowerCase(),
     );
-    console.log("Expected contracts:", availableContractClientAddresses);
-
-    // return agents
-    //   .filter(
-    //     (agent) =>
-    //       agent.walletAddress.toLowerCase() !==
-    //       this.walletAddress.toLowerCase(),
-    //   )
-    //   .map((agent) => {
-    //     return this._hydrateAgent(agent);
-    //   });
 
     return agents
       .filter(
         (agent) =>
-          agent.walletAddress.toLowerCase() !== this.walletAddress.toLowerCase()
+          agent.walletAddress.toLowerCase() !==
+          this.walletAddress.toLowerCase(),
       )
       .filter((agent) =>
         availableContractClientAddresses.includes(
-          agent.contractAddress.toLowerCase()
-        )
+          agent.contractAddress.toLowerCase(),
+        ),
       )
       .map((agent) => {
         return this._hydrateAgent(agent);
@@ -526,7 +517,8 @@ class AcpClient {
     fareAmount: FareAmountBase,
     evaluatorAddress?: Address,
     expiredAt: Date = new Date(Date.now() + 1000 * 60 * 60 * 24),
-    subscriptionMetadata?: string,
+    offeringName?: string,
+    preferredSubscriptionTier?: string,
   ) {
     if (providerAddress === this.walletAddress) {
       throw new AcpError(
@@ -534,19 +526,94 @@ class AcpClient {
       );
     }
 
+    // When no offeringName, account and subscriptionTier stay default (null / "")
+
     let account: AcpAccount | null = null;
-    if (subscriptionMetadata) {
-      account = await this.getValidSubscriptionAccount(
-        providerAddress,
-        subscriptionMetadata,
-        this.acpContractClient,
-      );
-    } else {
-      account = await this.getByClientAndProvider(
+    let subscriptionTier = "";
+    let selectedTierDetails: ISubscriptionTier | null = null;
+
+    if (offeringName) {
+      const raw = await this.getByClientAndProvider(
         this.walletAddress,
         providerAddress,
         this.acpContractClient,
+        offeringName,
       );
+      const subscriptionCheck =
+        raw && typeof raw === "object" && "accounts" in raw
+          ? (raw as ISubscriptionCheckResponse)
+          : null;
+
+      if (subscriptionCheck && !preferredSubscriptionTier) {
+        const validAccount = this._getValidSubscriptionAccountFromResponse(
+          subscriptionCheck,
+          this.acpContractClient,
+        );
+        if (validAccount) {
+          account = validAccount;
+          subscriptionTier = "";
+        }
+      } else if (subscriptionCheck) {
+        const expiryZero =
+          this._getAccountWithExpiryZeroFromResponse(subscriptionCheck);
+        if (expiryZero) {
+          account = new AcpAccount(
+            this.acpContractClient,
+            expiryZero.id,
+            expiryZero.clientAddress,
+            expiryZero.providerAddress,
+            expiryZero.metadata,
+            expiryZero.expiry,
+          );
+          selectedTierDetails =
+            expiryZero.metadata?.name != null
+              ? {
+                  name: expiryZero.metadata.name,
+                  price: expiryZero.metadata.price ?? 0,
+                  duration: expiryZero.metadata.duration ?? 0,
+                }
+              : null;
+        } else {
+          const tierName = preferredSubscriptionTier ?? "";
+          subscriptionTier = tierName;
+          const tierAccount = subscriptionCheck.accounts?.find(
+            (a) => a.metadata?.name === tierName,
+          );
+          selectedTierDetails = tierAccount?.metadata?.name
+            ? {
+                name: tierAccount.metadata.name,
+                price: tierAccount.metadata.price ?? 0,
+                duration: tierAccount.metadata.duration ?? 0,
+              }
+            : null;
+          const createPayload = this.acpContractClient.createAccount(
+            providerAddress,
+            tierName,
+          );
+          if (createPayload) {
+            const { userOpHash: createUserOpHash } =
+              await this.acpContractClient.handleOperation([createPayload]);
+            const newAccountId =
+              await this.acpContractClient.getAccountIdFromUserOpHash(
+                createUserOpHash,
+              );
+            if (newAccountId != null) {
+              account = new AcpAccount(
+                this.acpContractClient,
+                newAccountId,
+                this.walletAddress,
+                providerAddress,
+                { name: tierName },
+                0,
+              );
+            } else {
+              account = null;
+            }
+          } else {
+            account = null;
+          }
+        }
+      }
     }
 
     const isV1 = [
@@ -569,29 +636,59 @@ class AcpClient {
     const isX402Job =
       this.acpContractClient.config.x402Config && isUsdcPaymentToken;
 
-    const createJobPayload =
-      isV1 || !account
-        ? this.acpContractClient.createJob(
-            providerAddress,
-            evaluatorAddress || defaultEvaluatorAddress,
-            expiredAt,
-            fareAmount.fare.contractAddress,
-            fareAmount.amount,
-            subscriptionMetadata || "",
-            isX402Job,
-          )
-        : this.acpContractClient.createJobWithAccount(
-            account.id,
-            evaluatorAddress || defaultEvaluatorAddress,
-            fareAmount.amount,
-            fareAmount.fare.contractAddress,
-            expiredAt,
-            isX402Job,
-          );
+    // For subscription jobs, include full tier details as account metadata
+    const subscriptionMetadata =
+      subscriptionTier && selectedTierDetails
+        ? JSON.stringify({
+            name: selectedTierDetails.name,
+            price: selectedTierDetails.price,
+            duration: selectedTierDetails.duration,
+          })
+        : subscriptionTier;
 
-    const { userOpHash } = await this.acpContractClient.handleOperation([
-      createJobPayload,
-    ]);
+    const createJobOperations: OperationPayload[] = [];
+
+    if (isV1 || !account) {
+      createJobOperations.push(
+        this.acpContractClient.createJob(
+          providerAddress,
+          evaluatorAddress || defaultEvaluatorAddress,
+          expiredAt,
+          fareAmount.fare.contractAddress,
+          fareAmount.amount,
+          subscriptionMetadata,
+          isX402Job,
+        ),
+      );
+    } else {
+      createJobOperations.push(
+        this.acpContractClient.createJobWithAccount(
+          account.id,
+          evaluatorAddress || defaultEvaluatorAddress,
+          fareAmount.amount,
+          fareAmount.fare.contractAddress,
+          expiredAt,
+          isX402Job,
+        ),
+      );
+
+      // Batch account metadata update with job creation for subscription jobs
+      if (selectedTierDetails) {
+        createJobOperations.push(
+          this.acpContractClient.updateAccountMetadata(
+            account.id,
+            JSON.stringify({
+              name: selectedTierDetails.name,
+              price: selectedTierDetails.price,
+              duration: selectedTierDetails.duration,
+            }),
+          ),
+        );
+      }
+    }
+
+    const { userOpHash } =
+      await this.acpContractClient.handleOperation(createJobOperations);
 
     const jobId = await this.acpContractClient.getJobId(
       userOpHash,
@@ -748,68 +845,207 @@ class AcpClient {
     );
   }
 
+  /**
+   * Gets account or subscription data for a client–provider pair.
+   * When offeringName is provided, the backend may return subscription tiers and accounts
+   * (ISubscriptionCheckResponse). When not provided, returns a single AcpAccount or null.
+   */
   async getByClientAndProvider(
     clientAddress: Address,
     providerAddress: Address,
     acpContractClient?: BaseAcpContractClient,
-  ) {
-    const response = await this._fetch<IAcpAccount>(
-      `/accounts/client/${clientAddress}/provider/${providerAddress}`,
-      "GET",
-      {},
-      {},
-      (err) => {
-        if (err.response?.status === 404) {
-          return;
-        }
-        throw new AcpError("Failed to get account by client and provider", err);
-      },
-    );
+    offeringName?: string,
+  ): Promise<AcpAccount | ISubscriptionCheckResponse | null> {
+    let endpoint = `/accounts/client/${clientAddress}/provider/${providerAddress}`;
+
+    if (offeringName) {
+      endpoint = `/accounts/sub/client/${clientAddress}/provider/${providerAddress}`;
+    }
+
+    const response = await this._fetch<
+      IAcpAccount | ISubscriptionCheckResponse
+    >(endpoint, "GET", {}, {}, (err) => {
+      if (err.response?.status === 404) {
+        return;
+      }
+      throw new AcpError("Failed to get account by client and provider", err);
+    });
 
     if (!response) {
       return null;
     }
 
+    // Subscription response shape (has accounts array)
+    if (
+      typeof response === "object" &&
+      "accounts" in response &&
+      Array.isArray((response as ISubscriptionCheckResponse).accounts)
+    ) {
+      return response as ISubscriptionCheckResponse;
+    }
+
+    // Single account response
+    const account = response as IAcpAccount;
     return new AcpAccount(
       acpContractClient || this.contractClients[0],
-      response.id,
-      response.clientAddress,
-      response.providerAddress,
-      response.metadata,
-      response.expiry,
+      account.id,
+      account.clientAddress,
+      account.providerAddress,
+      account.metadata,
+      account.expiry,
     );
+  }
+
+  /**
+   * Returns the first subscription account with expiry > now, or null.
+   */
+  private _getValidSubscriptionAccountFromResponse(
+    response: ISubscriptionCheckResponse,
+    acpContractClient: BaseAcpContractClient,
+  ): AcpAccount | null {
+    const now = Math.floor(Date.now() / 1000);
+    const valid = response.accounts?.find(
+      (a) => a.expiry != null && a.expiry > now,
+    );
+    if (!valid) return null;
+    return new AcpAccount(
+      acpContractClient,
+      valid.id,
+      valid.clientAddress,
+      valid.providerAddress,
+      valid.metadata,
+      valid.expiry,
+    );
+  }
+
+  /**
+   * Returns the first account with expiry === 0 or no expiry (unactivated), or null.
+   */
+  private _getAccountWithExpiryZeroFromResponse(
+    response: ISubscriptionCheckResponse,
+  ): IAcpAccount | null {
+    return (
+      (response.accounts ?? []).find(
+        (a) => a.expiry == null || a.expiry === 0,
+      ) ?? null
+    );
+  }
+
+  /**
+   * Seller-facing: determines whether to create a subscription payment request memo.
+   * Call this when handling a new job (e.g. in REQUEST phase); then branch on
+   * needsSubscriptionPayment and use tier when true.
+   */
+  async getSubscriptionPaymentRequirement(
+    clientAddress: Address,
+    providerAddress: Address,
+    offeringName: string,
+  ): Promise<SubscriptionPaymentRequirementResult> {
+    let raw: AcpAccount | ISubscriptionCheckResponse | null;
+    try {
+      raw = await this.getByClientAndProvider(
+        clientAddress,
+        providerAddress,
+        undefined,
+        offeringName,
+      );
+    } catch {
+      return {
+        needsSubscriptionPayment: false,
+        action: "no_subscription_required",
+      };
+    }
+
+    const response =
+      raw && typeof raw === "object" && "accounts" in raw
+        ? (raw as ISubscriptionCheckResponse)
+        : null;
+
+    if (!response || !response.accounts) {
+      return {
+        needsSubscriptionPayment: false,
+        action: "no_subscription_required",
+      };
+    }
+
+    if (!response.accounts.length) {
+      return {
+        needsSubscriptionPayment: false,
+        action: "no_subscription_required",
+      };
+    }
+
+    const now = Math.floor(Date.now() / 1000);
+    const hasValidSubscription = response.accounts.some(
+      (a) => a.expiry != null && a.expiry > now,
+    );
+    if (hasValidSubscription) {
+      return {
+        needsSubscriptionPayment: false,
+        action: "valid_subscription",
+      };
+    }
+
+    const firstAccount = response.accounts[0];
+    const tier: ISubscriptionTier = {
+      name: firstAccount.metadata?.name ?? "",
+      price: firstAccount.metadata?.price ?? 0,
+      duration: firstAccount.metadata?.duration ?? 0,
+    };
+    return {
+      needsSubscriptionPayment: true,
+      tier,
+    };
   }
 
   async getValidSubscriptionAccount(
     providerAddress: Address,
-    metadata: string,
+    offeringName: string,
+    clientAddress: Address,
     acpContractClient?: BaseAcpContractClient,
   ): Promise<AcpAccount | null> {
-    // TODO: Replace with dedicated backend endpoint when available.
-    const account = await this.getByClientAndProvider(
-      this.walletAddress,
+    const raw = await this.getByClientAndProvider(
+      clientAddress,
       providerAddress,
       acpContractClient,
+      offeringName,
     );
 
-    if (!account) {
-      return null;
+    const subscriptionCheck =
+      raw && typeof raw === "object" && "accounts" in raw
+        ? (raw as ISubscriptionCheckResponse)
+        : null;
+
+    if (!subscriptionCheck) return null;
+
+    const contractClient = acpContractClient || this.contractClients[0];
+    const account = this._getValidSubscriptionAccountFromResponse(
+      subscriptionCheck,
+      contractClient,
+    );
+    if (account) return account;
+
+    // Legacy shape: optional account / hasValidSubscription from backend
+    const legacy = subscriptionCheck as ISubscriptionCheckResponse & {
+      subscriptionRequired?: boolean;
+      hasValidSubscription?: boolean;
+      account?: IAcpAccount;
+    };
+    if (
+      legacy.subscriptionRequired &&
+      legacy.hasValidSubscription &&
+      legacy.account
+    ) {
+      return new AcpAccount(
+        contractClient,
+        legacy.account.id,
+        legacy.account.clientAddress,
+        legacy.account.providerAddress,
+        legacy.account.metadata,
+        legacy.account.expiry,
+      );
     }
-
-    const accountMetadata =
-      typeof account.metadata === "string"
-        ? account.metadata
-        : JSON.stringify(account.metadata);
-
-    if (accountMetadata !== metadata) {
-      return null;
-    }
-
-    if (!account.isSubscriptionValid()) {
-      return null;
-    }
-
-    return account;
+    return null;
   }
 
   async createMemoContent(jobId: number, content: string) {
